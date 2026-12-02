@@ -436,6 +436,23 @@ uv run bandit -r . -c pyproject.toml
 uv run pytest tests/ --cov=.
 ```
 
+## Orbitix 自动签到
+
+`https://new.orbitix.site` 使用临时 Bearer Token 和 `/api/user/checkin` 接口。
+仓库工作流中的“Orbitix 每日签到”任务与现有签到任务独立运行，沿用每 6 小时的定时计划。
+
+在仓库的 **Settings → Environments → production → Environment secrets** 中添加：
+
+- `ORBITIX_USERNAME`：Orbitix 用户名。
+- `ORBITIX_PASSWORD`：Orbitix 登录密码。
+
+无需修改已有的 `ANYROUTER_ACCOUNTS_V2` 或 `PROVIDERS`。可在 Actions 页面手动运行
+“AnyRouter 自动签到”进行验证。脚本会读取服务端的“今日已签到”标记和奖励记录；当天已签到
+时直接报告记录，需要签到时提交请求并再次查询确认。认证失败或无法确认签到会使该任务失败。
+密码和临时令牌不会写入代码或签到日志，运行摘要会显示签到日期与当日奖励。
+
+本地运行时设置上述两个环境变量，然后执行 `uv run python orbitix_checkin.py`。
+
 ## 免责声明
 
 本脚本仅用于学习和研究目的，使用前请确保遵守相关网站的使用条款.

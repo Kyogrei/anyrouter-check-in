@@ -146,3 +146,29 @@ jobs:
           echo "调试截图已上传为 artifact: checkin-screenshots-${{ github.run_id }}"
           ls -la checkin_screenshots/
         fi
+
+  orbitix:
+    name: Orbitix 每日签到
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: production
+    steps:
+    - uses: actions/checkout@v6
+
+    - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
+      with:
+        version: "latest"
+
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.11'
+
+    - name: 安装依赖
+      run: uv sync --frozen --no-dev
+
+    - name: Orbitix 登录、签到并核对今日记录
+      env:
+        ORBITIX_USERNAME: ${{ secrets.ORBITIX_USERNAME }}
+        ORBITIX_PASSWORD: ${{ secrets.ORBITIX_PASSWORD }}
+        PYTHONIOENCODING: utf-8
+      run: uv run --no-sync python orbitix_checkin.py
