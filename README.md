@@ -453,6 +453,19 @@ uv run pytest tests/ --cov=.
 
 本地运行时设置上述两个环境变量，然后执行 `uv run python orbitix_checkin.py`。
 
+## ChatflowsAI 自动签到
+
+`https://ai.chatflowsai.com/custom/daily-checkin` 的签到周期在每天北京时间 12:00 重置。
+工作流中的“Chatflows 每日签到”任务沿用每 6 小时的检查计划，独立于其他站点运行。
+
+在 **Settings → Environments → production → Environment secrets** 中添加
+`CHATFLOWS_EMAIL` 和 `CHATFLOWS_PASSWORD`。脚本通过 `/api/v1/auth/login` 获取临时令牌，
+查询 `/api/checkin/status`，需要时调用 `/api/checkin`，随后核对本轮记录和签到时间。
+已领取时报告本轮奖励与余额；登录失败、接口异常或无法确认领取记录时，任务会失败。
+凭据只通过环境变量读取，日志和运行摘要不包含邮箱、密码或令牌。
+
+本地运行时设置上述两个环境变量，然后执行 `uv run python chatflows_checkin.py`。
+
 ## 免责声明
 
 本脚本仅用于学习和研究目的，使用前请确保遵守相关网站的使用条款.
