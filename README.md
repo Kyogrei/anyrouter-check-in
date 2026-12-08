@@ -349,6 +349,12 @@ PROVIDERS={"agentrouter":{"use_proxy":true}}
 
 ## 故障排除
 
+若 Actions 没有新增运行记录，先打开仓库的 **Actions** 页面查看横幅。GitHub 可能因 Fork 的 Actions 使用规模暂停整个仓库；此时工作流 API 仍可能显示 `active`，普通的权限或工作流启用 API 也可能返回成功，但手动触发仍报 `Actions has been disabled for this repository`。需要仓库维护者在 Actions 页重新启用该 Fork 的工作流，然后手动运行并核对各站点日志。仅调整 cron 不能解除这层暂停。
+
+签到工作流每 6 小时运行一次，使用 UTC 的 `00:17 / 06:17 / 12:17 / 18:17`，避开整点负载；GitHub 的定时任务可能延迟。北京时间对应 `08:17 / 14:17 / 20:17 / 次日 02:17`。
+
+AnyRouter / AgentRouter 作业要求所有已配置账号都成功才返回成功，并始终在运行摘要列出账号结果。登录会先检查 `/api/user/login` 的服务端响应，再通过 `/api/user/self` 核验会话；即使页面没有再次请求用户接口，也会主动请求核对。登录请求失败、额外验证要求、非 JSON 的 WAF 页面和用户身份校验失败都会报告失败。
+
 如果签到失败，请检查：
 
 1. 账号配置格式是否正确

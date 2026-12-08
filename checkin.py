@@ -9,6 +9,7 @@ import json
 import os
 import sys
 from datetime import datetime
+from pathlib import Path
 
 if hasattr(sys.stdout, 'reconfigure'):
 	sys.stdout.reconfigure(line_buffering=True)
@@ -186,11 +187,12 @@ async def login_with_credentials(
 			account_name=account_name,
 		)
 
+		login_api_user = None
 		if not await is_logged_in(page):
 			if await has_session_cookie(page):
 				print(f'[WARN] {account_name}: Stale session cookie on login page, forcing email login')
 			await save_login_screenshot(page, provider_name, account_name, 'before-email-login')
-			await login_with_email_form(
+			login_api_user = await login_with_email_form(
 				page,
 				email,
 				password,
@@ -202,7 +204,14 @@ async def login_with_credentials(
 			print(f'[INFO] {account_name}: Browser profile already logged in')
 
 		console_url = f'{provider_config.domain}/console'
-		user_profile = await verify_browser_login(page, console_url, timeout_ms)
+		user_profile = await verify_browser_login(
+			page,
+			console_url,
+			timeout_ms,
+			api_user=login_api_user,
+			api_user_key=provider_config.api_user_key,
+			user_info_path=provider_config.user_info_path,
+		)
 		if not user_profile:
 			cookies = await context.cookies()
 			cookie_names = [c.get('name') for c in cookies if c.get('name')]
@@ -292,24 +301,32 @@ def execute_check_in(client, account_name: str, provider_config, headers: dict):
 	if response.status_code == 200:
 		try:
 			result = response.json()
-			if result.get('ret') == 1 or result.get('code') == 0 or result.get('success'):
+			if not isinstance(result, dict):
+				print(f'[FAILED] {account_name}: Check-in failed - Invalid response format')
+				return False
+			accepted = result.get('success') is True or (
+				result.get('success') is not False
+				and (
+					(type(result.get('ret')) is int and result['ret'] == 1)
+					or (type(result.get('code')) is int and result['code'] == 0)
+				)
+			)
+			if accepted:
 				print(f'[SUCCESS] {account_name}: Check-in successful!')
 				return True
 			else:
 				error_msg = result.get('msg', result.get('message', 'Unknown error'))
 				already_checked_keywords = ['已经签到', '已签到', '重复签到', 'already checked', 'already signed']
-				if any(keyword in error_msg.lower() for keyword in already_checked_keywords):
+				if isinstance(error_msg, str) and any(
+					keyword in error_msg.lower() for keyword in already_checked_keywords
+				):
 					print(f'[SUCCESS] {account_name}: Already checked in today')
 					return True
-				print(f'[FAILED] {account_name}: Check-in failed - {error_msg}')
+				print(f'[FAILED] {account_name}: Check-in request rejected by the provider')
 				return False
 		except json.JSONDecodeError:
-			if 'success' in response.text.lower():
-				print(f'[SUCCESS] {account_name}: Check-in successful!')
-				return True
-			else:
-				print(f'[FAILED] {account_name}: Check-in failed - Invalid response format')
-				return False
+			print(f'[FAILED] {account_name}: Check-in failed - Invalid response format')
+			return False
 	else:
 		print(f'[FAILED] {account_name}: Check-in failed - HTTP {response.status_code}')
 		return False
@@ -456,8 +473,14 @@ def run_check_in_requests(
 				print(user_info_before.get('error', 'Unknown error'))
 
 			if provider_config.needs_manual_check_in():
+				if not user_info_before or user_info_before.get('success') is not True:
+					print(f'[FAILED] {account_name}: Cannot check in without a verified user profile')
+					return False, user_info_before, None
 				success = execute_check_in(client, account_name, provider_config, headers)
 				user_info_after = get_user_info(client, headers, user_info_url)
+				if not user_info_after or user_info_after.get('success') is not True:
+					print(f'[FAILED] {account_name}: User profile could not be confirmed after check-in')
+					success = False
 				return success, user_info_before, user_info_after
 
 			user_info_after = get_user_info(client, headers, user_info_url)
@@ -471,6 +494,22 @@ def run_check_in_requests(
 	except Exception as e:
 		print(f'[FAILED] {account_name}: Error occurred during check-in process - {str(e)[:50]}...')
 		return False, None, None
+
+
+def write_checkin_summary(results: list[dict]) -> None:
+	"""即使余额没有变化，也把每个账号的实际状态写入 Actions 摘要。"""
+	path = os.getenv('GITHUB_STEP_SUMMARY')
+	if not path:
+		return
+	lines = ['### AnyRouter / AgentRouter', '', '| Account | Result |', '| --- | --- |']
+	for result in results:
+		name = result['name'].replace('|', r'\|').replace('\n', ' ').replace('\r', ' ')
+		status = 'Success' if result['success'] else 'Failed'
+		lines.append(f'| {name} | {status} |')
+	succeeded = sum(result['success'] for result in results)
+	lines.extend(['', f'Confirmed: {succeeded}/{len(results)}. Any failed account makes this job fail.', ''])
+	with Path(path).open('a', encoding='utf-8') as summary:
+		summary.write('\n'.join(lines))
 
 
 async def main():
@@ -505,20 +544,19 @@ async def main():
 
 	last_balance_hash = load_balance_hash()
 
-	success_count = 0
 	total_count = len(accounts)
 	notification_content = []
 	current_balances = {}
 	account_check_in_details = {}
+	account_results: list[dict] = []
 	need_notify = False
 	balance_changed = False
 
 	for i, account in enumerate(accounts):
 		account_key = f'account_{i + 1}'
+		account_results.append({'name': account.get_display_name(i), 'success': False})
 		try:
 			success, user_info_before, user_info_after = await check_in_account(account, i, app_config)
-			if success:
-				success_count += 1
 
 			should_notify_this_account = False
 
@@ -567,6 +605,7 @@ async def main():
 				elif user_info_after:
 					account_result += f'\n{user_info_after.get("error", "Unknown error")}'
 				notification_content.append(account_result)
+			account_results[-1]['success'] = success
 
 		except Exception as e:
 			account_name = account.get_display_name(i)
@@ -574,6 +613,7 @@ async def main():
 			need_notify = True
 			notification_content.append(f'[FAIL] {account_name} exception: {str(e)[:50]}...')
 
+	success_count = sum(result['success'] for result in account_results)
 	current_balance_hash = generate_balance_hash(current_balances) if current_balances else None
 	if current_balance_hash:
 		if last_balance_hash is None:
@@ -599,6 +639,8 @@ async def main():
 
 	if current_balance_hash:
 		save_balance_hash(current_balance_hash)
+
+	write_checkin_summary(account_results)
 
 	if need_notify and notification_content:
 		summary = [
@@ -635,7 +677,10 @@ async def main():
 	else:
 		print('[INFO] All accounts successful and no balance changes detected, notification skipped')
 
-	sys.exit(0 if success_count > 0 else 1)
+	failed_count = total_count - success_count
+	if failed_count and os.getenv('GITHUB_ACTIONS') == 'true':
+		print(f'::error::{failed_count}/{total_count} accounts failed; see the account results in the job summary')
+	sys.exit(0 if success_count == total_count else 1)
 
 
 def run_main():

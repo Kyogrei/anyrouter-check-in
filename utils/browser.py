@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from utils.debug import debug_print, is_debug_enabled
 from utils.popups import dismiss_popups, setup_popup_guard
@@ -375,22 +376,63 @@ async def has_session_cookie(page: Page) -> bool:
 def _extract_user_profile(payload: object) -> dict | None:
 	if not isinstance(payload, dict):
 		return None
-	data = payload.get('data')
-	if payload.get('success') is True and isinstance(data, dict) and data.get('id'):
-		return data
-	if payload.get('id'):
-		return payload
+	if 'success' in payload and payload['success'] is not True:
+		return None
+	data = payload.get('data') if 'success' in payload else payload
+	if isinstance(data, dict):
+		user_id = data.get('id')
+		if type(user_id) is int and user_id > 0:
+			return data
+		if isinstance(user_id, str) and user_id.isdecimal() and int(user_id) > 0:
+			return data
 	return None
 
 
-async def _parse_user_self_response(response) -> dict | None:
-	if USER_SELF_API_SUFFIX not in response.url or response.status != 200:
+async def _parse_user_self_response(response, user_info_url: str) -> dict | None:
+	actual, expected = urlsplit(response.url), urlsplit(user_info_url)
+	if (actual.scheme, actual.netloc, actual.path) != (expected.scheme, expected.netloc, expected.path):
+		return None
+	if response.status != 200:
 		return None
 	try:
 		payload = await response.json()
 	except Exception:  # nosec B110
 		return None
 	return _extract_user_profile(payload)
+
+
+async def _fetch_user_profile(
+	page: Page, user_info_url: str, *, api_user: str | None, api_user_key: str, timeout_ms: int
+) -> dict | None:
+	"""主动核验会话，使用登录接口返回的用户 ID，不依赖 SPA 再次发出请求。"""
+	try:
+		result = await page.evaluate(
+			"""async ({ url, apiUser, apiUserKey, timeout }) => {
+				if (new URL(url).origin !== location.origin) return { status: 0 };
+				const controller = new AbortController();
+				const timer = setTimeout(() => controller.abort(), timeout);
+				try {
+					const headers = { Accept: 'application/json, text/plain, */*' };
+					if (apiUser) headers[apiUserKey] = apiUser;
+					const response = await fetch(url, {
+						credentials: 'include', cache: 'no-store', headers, signal: controller.signal,
+					});
+					let payload = null;
+					try { payload = await response.json(); } catch { /* WAF HTML is not authentication. */ }
+					return { status: response.status, payload };
+				} finally { clearTimeout(timer); }
+			}""",
+			{'url': user_info_url, 'apiUser': api_user, 'apiUserKey': api_user_key, 'timeout': min(timeout_ms, 15_000)},
+		)
+		if not isinstance(result, dict):
+			return None
+		profile = _extract_user_profile(result.get('payload')) if result.get('status') == 200 else None
+		if profile and (api_user is None or str(profile['id']) == str(api_user)):
+			return profile
+		print(f'[WARN] Direct user profile verification failed (HTTP {result.get("status", 0)})')
+	except Exception:  # nosec B110
+		print('[WARN] Direct user profile verification failed (network or page navigation)')
+	return None
 
 
 async def is_logged_in(page: Page) -> bool:
@@ -427,9 +469,18 @@ async def wait_for_logged_in(page: Page, timeout_ms: int = SESSION_WAIT_TIMEOUT_
 	return False
 
 
-async def verify_browser_login(page: Page, console_url: str, timeout_ms: int) -> dict | None:
-	"""跳转 /console 并拦截 /api/user/self，用浏览器会话确认登录用户。"""
-	verify_timeout = min(timeout_ms, SESSION_WAIT_TIMEOUT_MS)
+async def verify_browser_login(
+	page: Page,
+	console_url: str,
+	timeout_ms: int,
+	*,
+	api_user: str | None = None,
+	api_user_key: str = 'new-api-user',
+	user_info_path: str = USER_SELF_API_SUFFIX,
+) -> dict | None:
+	"""监听并主动请求用户接口，用服务端返回的身份确认浏览器会话。"""
+	console = urlsplit(console_url)
+	user_info_url = f'{console.scheme}://{console.netloc}{user_info_path}'
 	captured_profile: dict | None = None
 	verified = asyncio.Event()
 
@@ -437,25 +488,40 @@ async def verify_browser_login(page: Page, console_url: str, timeout_ms: int) ->
 		nonlocal captured_profile
 		if captured_profile is not None:
 			return
-		profile = await _parse_user_self_response(response)
-		if profile:
+		profile = await _parse_user_self_response(response, user_info_url)
+		if profile and (api_user is None or str(profile['id']) == str(api_user)):
 			captured_profile = profile
 			verified.set()
 
 	page.on('response', on_response)
 	try:
-		print(f'[INFO] Verifying login via {console_url} and {USER_SELF_API_SUFFIX}')
+		print(f'[INFO] Verifying login via {console_url} and {user_info_path}')
 		await page.goto(console_url, wait_until='load', timeout=min(timeout_ms, 60_000))
 		try:
-			await page.wait_for_load_state('networkidle', timeout=20_000)
+			await page.wait_for_load_state('networkidle', timeout=min(timeout_ms, 5_000))
 		except Exception:  # nosec B110
 			pass
 
+		# Explicitly request the endpoint even when this SPA build does not
+		# issue another user-self request after navigation. Preserve its WAF
+		# cookies, origin and user-ID header by using the same browser page.
+		if captured_profile is None:
+			profile = await _fetch_user_profile(
+				page, user_info_url, api_user=api_user, api_user_key=api_user_key, timeout_ms=timeout_ms
+			)
+			if captured_profile is None:
+				captured_profile = profile
 		if captured_profile is None:
 			try:
-				await asyncio.wait_for(verified.wait(), timeout=verify_timeout / 1000)
+				await asyncio.wait_for(verified.wait(), timeout=min(timeout_ms, 5_000) / 1000)
 			except TimeoutError:
 				pass
+			if captured_profile is None:
+				profile = await _fetch_user_profile(
+					page, user_info_url, api_user=api_user, api_user_key=api_user_key, timeout_ms=timeout_ms
+				)
+				if captured_profile is None:
+					captured_profile = profile
 	finally:
 		page.remove_listener('response', on_response)
 
@@ -737,7 +803,21 @@ async def fill_email_credentials(page: Page, email: str, password: str, timeout_
 	await _set_input_value(password_input, password, action_timeout)
 
 
-async def submit_login_form(page: Page, timeout_ms: int) -> None:
+def _login_rejection_reason(payload: dict) -> str:
+	"""只输出错误类别，不把服务端原文中的凭据或账号信息写入日志。"""
+	message = str(payload.get('message', payload.get('msg', ''))).lower()
+	if any(word in message for word in ('password', 'credential', '密码', '账号', '用户名')):
+		return 'credentials rejected'
+	if any(word in message for word in ('captcha', 'turnstile', 'verification', '验证', '2fa', 'two-factor')):
+		return 'additional verification required'
+	if any(word in message for word in ('rate', 'frequent', '频繁', '稍后')):
+		return 'login rate limit reached'
+	return 'request rejected; check credentials or additional verification'
+
+
+async def submit_login_form(page: Page, timeout_ms: int) -> str | None:
+	from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
 	action_timeout = min(timeout_ms, FORM_ACTION_TIMEOUT_MS)
 	submit = await _first_visible_locator(page, SUBMIT_SELECTORS)
 	if not submit:
@@ -751,13 +831,42 @@ async def submit_login_form(page: Page, timeout_ms: int) -> None:
 				continue
 	if not submit:
 		raise TimeoutError(f'Cannot find submit button: {SUBMIT_SELECTORS}')
+	login_origin = urlsplit(page.url)
+
+	def is_login_response(response) -> bool:
+		url = urlsplit(response.url)
+		return (
+			(url.scheme, url.netloc) == (login_origin.scheme, login_origin.netloc)
+			and url.path.rstrip('/') == '/api/user/login'
+			and response.request.method == 'POST'
+		)
+
 	try:
-		await submit.click(timeout=action_timeout)
+		async with page.expect_response(is_login_response, timeout=min(timeout_ms, 30_000)) as login_response:
+			try:
+				await submit.click(timeout=action_timeout)
+			except Exception:
+				await submit.click(force=True, timeout=action_timeout)
+		response = await login_response.value
+	except (TimeoutError, PlaywrightTimeoutError):
+		raise TimeoutError(
+			'Login form sent no login API response; check form requirements or site verification'
+		) from None
+	if response.status != 200:
+		raise RuntimeError(f'Login API failed: HTTP {response.status}')
+	try:
+		payload = await response.json()
 	except Exception:
-		await submit.click(force=True, timeout=action_timeout)
+		raise RuntimeError('Login API returned non-JSON content; site verification may be required') from None
+	if not isinstance(payload, dict):
+		raise RuntimeError('Login API returned an invalid response')
+	if payload.get('success') is not True:
+		raise RuntimeError(f'Login API failed: {_login_rejection_reason(payload)}')
+	profile = _extract_user_profile(payload)
+	print('[INFO] Login API accepted credentials; verifying the authenticated session')
 	await _wait_for_optional_load_state(page, 'domcontentloaded', action_timeout)
-	await _wait_for_optional_load_state(page, 'networkidle', min(timeout_ms, 30_000))
-	await wait_for_logged_in(page, SESSION_WAIT_TIMEOUT_MS)
+	await _wait_for_optional_load_state(page, 'networkidle', min(timeout_ms, 5_000))
+	return str(profile['id']) if profile else None
 
 
 async def login_with_email_form(
@@ -768,7 +877,7 @@ async def login_with_email_form(
 	*,
 	provider: str = '',
 	account_name: str = '',
-) -> None:
+) -> str | None:
 	await _open_email_login_form(
 		page,
 		timeout_ms,
@@ -776,4 +885,4 @@ async def login_with_email_form(
 		account_name=account_name,
 	)
 	await fill_email_credentials(page, email, password, timeout_ms)
-	await submit_login_form(page, timeout_ms)
+	return await submit_login_form(page, timeout_ms)

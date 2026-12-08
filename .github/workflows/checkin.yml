@@ -6,7 +6,7 @@ concurrency:
   cancel-in-progress: false
 on:
   schedule:
-    - cron: '0 */6 * * *'
+    - cron: '17 */6 * * *'
   workflow_dispatch:
     inputs:
       debug:
@@ -115,11 +115,6 @@ jobs:
       run: |
         xvfb-run -a --server-args="-screen 0 1920x1080x24" uv run checkin.py
 
-    - name: 清理运行凭据
-      if: always()
-      run: |
-        rm -rf .browser_profiles checkin_screenshots
-
     - name: 上传调试截图
       if: always() && env.DEBUG_MODE == 'true'
       env:
@@ -146,6 +141,11 @@ jobs:
           echo "调试截图已上传为 artifact: checkin-screenshots-${{ github.run_id }}"
           ls -la checkin_screenshots/
         fi
+
+    - name: 清理运行凭据
+      if: always()
+      run: |
+        rm -rf .browser_profiles checkin_screenshots
 
   orbitix:
     name: Orbitix 每日签到
