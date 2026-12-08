@@ -215,6 +215,8 @@ async def login_with_credentials(
 		if not user_profile:
 			cookies = await context.cookies()
 			cookie_names = [c.get('name') for c in cookies if c.get('name')]
+			session_present = any(c.get('name') == 'session' and c.get('value') for c in cookies)
+			print(f'[INFO] {account_name}: Session cookie {"present" if session_present else "absent"} after login')
 			print(f'[FAILED] {account_name}: Login failed - /api/user/self not verified')
 			debug_print(f'[INFO] {account_name}: Current URL: {page.url}')
 			debug_print(f'[INFO] {account_name}: Got cookies: {cookie_names}')

@@ -401,6 +401,21 @@ async def _parse_user_self_response(response, user_info_url: str) -> dict | None
 	return _extract_user_profile(payload)
 
 
+def _profile_failure_reason(payload: object) -> str:
+	if not isinstance(payload, dict):
+		return 'no JSON user profile'
+	message = str(payload.get('message', payload.get('msg', ''))).lower()
+	if 'new-api-user' in message or 'user id' in message:
+		return 'user ID header missing or invalid'
+	if any(word in message for word in ('未登录', 'access token', 'unauthorized', 'not logged')):
+		return 'server did not recognize a session or access token'
+	if any(word in message for word in ('不匹配', 'mismatch')):
+		return 'session and user ID did not match'
+	if any(word in message for word in ('过期', 'expired', '无效', 'invalid')):
+		return 'session or token invalid or expired'
+	return 'provider rejected the user profile request'
+
+
 async def _fetch_user_profile(
 	page: Page, user_info_url: str, *, api_user: str | None, api_user_key: str, timeout_ms: int
 ) -> dict | None:
@@ -429,7 +444,8 @@ async def _fetch_user_profile(
 		profile = _extract_user_profile(result.get('payload')) if result.get('status') == 200 else None
 		if profile and (api_user is None or str(profile['id']) == str(api_user)):
 			return profile
-		print(f'[WARN] Direct user profile verification failed (HTTP {result.get("status", 0)})')
+		reason = _profile_failure_reason(result.get('payload'))
+		print(f'[WARN] Direct user profile verification failed (HTTP {result.get("status", 0)}): {reason}')
 	except Exception:  # nosec B110
 		print('[WARN] Direct user profile verification failed (network or page navigation)')
 	return None
@@ -863,6 +879,10 @@ async def submit_login_form(page: Page, timeout_ms: int) -> str | None:
 	if payload.get('success') is not True:
 		raise RuntimeError(f'Login API failed: {_login_rejection_reason(payload)}')
 	profile = _extract_user_profile(payload)
+	data = payload.get('data')
+	known_fields = ('id', 'user', 'user_id', 'token', 'access_token', 'require_2fa', 'requires_2fa', 'need_2fa')
+	fields = ','.join(key for key in known_fields if isinstance(data, dict) and key in data) or 'none'
+	print(f'[INFO] Login authentication metadata: user_id={"present" if profile else "absent"}; data_fields={fields}')
 	print('[INFO] Login API accepted credentials; verifying the authenticated session')
 	await _wait_for_optional_load_state(page, 'domcontentloaded', action_timeout)
 	await _wait_for_optional_load_state(page, 'networkidle', min(timeout_ms, 5_000))

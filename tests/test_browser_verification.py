@@ -156,3 +156,18 @@ async def test_submit_login_does_not_accept_waf_html(monkeypatch):
 		await browser.submit_login_form(page, 60_000)
 
 	assert 'private HTML' not in str(error.value)
+
+
+def test_profile_rejection_reason_never_logs_private_server_message():
+	assert (
+		browser._profile_failure_reason({'message': 'New-Api-User missing: private@example.test'})
+		== 'user ID header missing or invalid'
+	)
+	assert (
+		browser._profile_failure_reason({'message': 'access token required: private@example.test'})
+		== 'server did not recognize a session or access token'
+	)
+	assert (
+		browser._profile_failure_reason({'message': 'private@example.test'})
+		== 'provider rejected the user profile request'
+	)
