@@ -8,7 +8,7 @@ import hashlib
 import json
 import os
 import sys
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 if hasattr(sys.stdout, 'reconfigure'):
@@ -21,6 +21,7 @@ from cloakbrowser import launch_async
 from dotenv import load_dotenv
 
 from utils.browser import (
+	BrowserLoginAuth,
 	BrowserLoginResult,
 	has_session_cookie,
 	is_logged_in,
@@ -187,12 +188,12 @@ async def login_with_credentials(
 			account_name=account_name,
 		)
 
-		login_api_user = None
+		login_auth = BrowserLoginAuth()
 		if not await is_logged_in(page):
 			if await has_session_cookie(page):
 				print(f'[WARN] {account_name}: Stale session cookie on login page, forcing email login')
 			await save_login_screenshot(page, provider_name, account_name, 'before-email-login')
-			login_api_user = await login_with_email_form(
+			login_auth = await login_with_email_form(
 				page,
 				email,
 				password,
@@ -208,9 +209,10 @@ async def login_with_credentials(
 			page,
 			console_url,
 			timeout_ms,
-			api_user=login_api_user,
+			api_user=login_auth.api_user,
 			api_user_key=provider_config.api_user_key,
 			user_info_path=provider_config.user_info_path,
+			access_token=login_auth.access_token,
 		)
 		if not user_profile:
 			cookies = await context.cookies()
@@ -235,7 +237,7 @@ async def login_with_credentials(
 			success_msg += f', api_user={api_user}'
 		print(success_msg)
 		await context.close()
-		return BrowserLoginResult(cookies=all_cookies, api_user=api_user)
+		return BrowserLoginResult(cookies=all_cookies, api_user=api_user, access_token=login_auth.access_token)
 
 	except Exception as e:
 		print(f'[FAILED] {account_name}: Error during login: {e}')
@@ -288,12 +290,64 @@ async def prepare_cookies(account_name: str, provider_config, user_cookies: dict
 	return {**waf_cookies, **user_cookies}
 
 
+def execute_newapi_check_in(client, account_name: str, domain: str, headers: dict) -> bool | None:
+	"""核对新版 New API 的每日记录；仅接口不存在时回退旧版接口。"""
+	url = f'{domain}/api/user/checkin'
+	try:
+		for attempt in range(2):
+			response = client.get(url, headers=headers, timeout=30)
+			if attempt == 0 and response.status_code in (404, 405):
+				return None
+			if response.status_code != 200:
+				raise ValueError('Daily status request failed')
+			payload = response.json()
+			if not isinstance(payload, dict) or payload.get('success') is not True:
+				raise ValueError('Daily status was rejected')
+			data = payload.get('data')
+			if not isinstance(data, dict) or data.get('enabled') is not True:
+				raise ValueError('Daily check-in is unavailable')
+			stats = data.get('stats')
+			if not isinstance(stats, dict) or not isinstance(stats.get('checked_in_today'), bool):
+				raise ValueError('Daily confirmation missing')
+			if stats['checked_in_today']:
+				records = stats.get('records')
+				if not isinstance(records, list) or not records:
+					raise ValueError('Daily record missing')
+				confirmed = []
+				for record in records:
+					if not isinstance(record, dict):
+						raise ValueError('Invalid daily record')
+					checkin_date = date.fromisoformat(record['checkin_date']).isoformat()
+					quota = record['quota_awarded']
+					if type(quota) is not int or quota < 0:
+						raise ValueError('Invalid daily reward')
+					confirmed.append((checkin_date, quota))
+				checkin_date, quota = max(confirmed)
+				print(
+					f'[SUCCESS] {account_name}: Daily record confirmed; date {checkin_date}; reward ${quota / 500000:.2f}'
+				)
+				return True
+			if attempt == 0:
+				response = client.post(url, headers=headers, json={}, timeout=30)
+				if response.status_code not in (200, 409):
+					raise ValueError('Daily claim request failed')
+	except (httpx.HTTPError, ValueError, TypeError, KeyError):
+		pass
+	print(f'[FAILED] {account_name}: New API daily check-in record could not be confirmed')
+	return False
+
+
 def execute_check_in(client, account_name: str, provider_config, headers: dict):
 	"""执行签到请求"""
 	print(f'[NETWORK] {account_name}: Executing check-in')
 
 	checkin_headers = headers.copy()
 	checkin_headers.update({'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'})
+
+	if headers.get('Authorization') and provider_config.sign_in_path == '/api/user/sign_in':
+		confirmed = execute_newapi_check_in(client, account_name, provider_config.domain, checkin_headers)
+		if confirmed is not None:
+			return confirmed
 
 	sign_in_url = f'{provider_config.domain}{provider_config.sign_in_path}'
 	response = client.post(sign_in_url, headers=checkin_headers, timeout=30)
@@ -384,6 +438,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 	# 邮箱密码优先
 	all_cookies = None
 	resolved_api_user: str | None = None
+	access_token: str | None = None
 	auth_method = None
 	if account.has_login_credentials():
 		print(f'[INFO] {account_name}: Attempting email/password login (priority)...')
@@ -398,6 +453,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		if login_result:
 			all_cookies = login_result.cookies
 			resolved_api_user = login_result.api_user
+			access_token = login_result.access_token
 			auth_method = 'email/password'
 		else:
 			print(f'[FAILED] {account_name}: Email/password login failed, will not use stale session cookies')
@@ -410,17 +466,18 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		all_cookies = await prepare_cookies(account_name, provider_config, user_cookies)
 		auth_method = 'session cookies'
 
-	if not all_cookies:
+	if not all_cookies and not access_token:
 		return False, None, None
 
 	print(f'[AUTH] {account_name}: Using auth method -> {auth_method}')
 
 	return run_check_in_requests(
-		all_cookies,
+		all_cookies or {},
 		account,
 		account_name,
 		provider_config,
 		api_user_override=resolved_api_user,
+		access_token=access_token,
 		use_proxy=provider_config.use_proxy,
 	)
 
@@ -432,6 +489,7 @@ def run_check_in_requests(
 	provider_config,
 	*,
 	api_user_override: str | None = None,
+	access_token: str | None = None,
 	use_proxy: bool = False,
 ) -> tuple[bool, dict | None, dict | None]:
 	"""执行 HTTP 签到请求（同步，避免在 async 上下文中使用阻塞 httpx）。"""
@@ -466,6 +524,8 @@ def run_check_in_requests(
 			api_user = api_user_override or account.api_user
 			if api_user:
 				headers[provider_config.api_user_key] = api_user
+			if access_token:
+				headers['Authorization'] = f'Bearer {access_token}'
 
 			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
 			user_info_before = get_user_info(client, headers, user_info_url)

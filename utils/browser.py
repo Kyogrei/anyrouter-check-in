@@ -6,7 +6,7 @@ import asyncio
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -142,8 +142,15 @@ _OPEN_EMAIL_FORM_JS = """() => {
 
 @dataclass(frozen=True)
 class BrowserLoginResult:
-	cookies: dict[str, str]
+	cookies: dict[str, str] = field(repr=False)
 	api_user: str | None = None
+	access_token: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
+class BrowserLoginAuth:
+	api_user: str | None = None
+	access_token: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -379,6 +386,8 @@ def _extract_user_profile(payload: object) -> dict | None:
 	if 'success' in payload and payload['success'] is not True:
 		return None
 	data = payload.get('data') if 'success' in payload else payload
+	if isinstance(data, dict) and isinstance(data.get('user'), dict):
+		data = data['user']
 	if isinstance(data, dict):
 		user_id = data.get('id')
 		if type(user_id) is int and user_id > 0:
@@ -417,18 +426,25 @@ def _profile_failure_reason(payload: object) -> str:
 
 
 async def _fetch_user_profile(
-	page: Page, user_info_url: str, *, api_user: str | None, api_user_key: str, timeout_ms: int
+	page: Page,
+	user_info_url: str,
+	*,
+	api_user: str | None,
+	api_user_key: str,
+	access_token: str | None,
+	timeout_ms: int,
 ) -> dict | None:
 	"""主动核验会话，使用登录接口返回的用户 ID，不依赖 SPA 再次发出请求。"""
 	try:
 		result = await page.evaluate(
-			"""async ({ url, apiUser, apiUserKey, timeout }) => {
+			"""async ({ url, apiUser, apiUserKey, accessToken, timeout }) => {
 				if (new URL(url).origin !== location.origin) return { status: 0 };
 				const controller = new AbortController();
 				const timer = setTimeout(() => controller.abort(), timeout);
 				try {
 					const headers = { Accept: 'application/json, text/plain, */*' };
 					if (apiUser) headers[apiUserKey] = apiUser;
+					if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
 					const response = await fetch(url, {
 						credentials: 'include', cache: 'no-store', headers, signal: controller.signal,
 					});
@@ -437,7 +453,13 @@ async def _fetch_user_profile(
 					return { status: response.status, payload };
 				} finally { clearTimeout(timer); }
 			}""",
-			{'url': user_info_url, 'apiUser': api_user, 'apiUserKey': api_user_key, 'timeout': min(timeout_ms, 15_000)},
+			{
+				'url': user_info_url,
+				'apiUser': api_user,
+				'apiUserKey': api_user_key,
+				'accessToken': access_token,
+				'timeout': min(timeout_ms, 15_000),
+			},
 		)
 		if not isinstance(result, dict):
 			return None
@@ -493,6 +515,7 @@ async def verify_browser_login(
 	api_user: str | None = None,
 	api_user_key: str = 'new-api-user',
 	user_info_path: str = USER_SELF_API_SUFFIX,
+	access_token: str | None = None,
 ) -> dict | None:
 	"""监听并主动请求用户接口，用服务端返回的身份确认浏览器会话。"""
 	console = urlsplit(console_url)
@@ -523,7 +546,12 @@ async def verify_browser_login(
 		# cookies, origin and user-ID header by using the same browser page.
 		if captured_profile is None:
 			profile = await _fetch_user_profile(
-				page, user_info_url, api_user=api_user, api_user_key=api_user_key, timeout_ms=timeout_ms
+				page,
+				user_info_url,
+				api_user=api_user,
+				api_user_key=api_user_key,
+				access_token=access_token,
+				timeout_ms=timeout_ms,
 			)
 			if captured_profile is None:
 				captured_profile = profile
@@ -534,7 +562,12 @@ async def verify_browser_login(
 				pass
 			if captured_profile is None:
 				profile = await _fetch_user_profile(
-					page, user_info_url, api_user=api_user, api_user_key=api_user_key, timeout_ms=timeout_ms
+					page,
+					user_info_url,
+					api_user=api_user,
+					api_user_key=api_user_key,
+					access_token=access_token,
+					timeout_ms=timeout_ms,
 				)
 				if captured_profile is None:
 					captured_profile = profile
@@ -831,7 +864,7 @@ def _login_rejection_reason(payload: dict) -> str:
 	return 'request rejected; check credentials or additional verification'
 
 
-async def submit_login_form(page: Page, timeout_ms: int) -> str | None:
+async def submit_login_form(page: Page, timeout_ms: int) -> BrowserLoginAuth:
 	from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 	action_timeout = min(timeout_ms, FORM_ACTION_TIMEOUT_MS)
@@ -880,13 +913,27 @@ async def submit_login_form(page: Page, timeout_ms: int) -> str | None:
 		raise RuntimeError(f'Login API failed: {_login_rejection_reason(payload)}')
 	profile = _extract_user_profile(payload)
 	data = payload.get('data')
-	known_fields = ('id', 'user', 'user_id', 'token', 'access_token', 'require_2fa', 'requires_2fa', 'need_2fa')
-	fields = ','.join(key for key in known_fields if isinstance(data, dict) and key in data) or 'none'
-	print(f'[INFO] Login authentication metadata: user_id={"present" if profile else "absent"}; data_fields={fields}')
+	if not profile:
+		raise RuntimeError('Login did not return an authenticated user; additional verification may be required')
+	access_token = None
+	if isinstance(data, dict) and isinstance(data.get('user'), dict):
+		# New API returns a dashboard token beside the nested user, rather
+		# than the legacy session cookie or a user-created API access token.
+		token = data.get('access_token')
+		token_type = data.get('token_type', 'Bearer')
+		if (
+			not isinstance(token, str)
+			or not token.strip()
+			or not isinstance(token_type, str)
+			or token_type.lower() != 'bearer'
+		):
+			raise RuntimeError('Login did not return a valid Bearer access token')
+		access_token = token.strip()
+	print(f'[INFO] Login authentication: {"Bearer token" if access_token else "session cookies"}')
 	print('[INFO] Login API accepted credentials; verifying the authenticated session')
 	await _wait_for_optional_load_state(page, 'domcontentloaded', action_timeout)
 	await _wait_for_optional_load_state(page, 'networkidle', min(timeout_ms, 5_000))
-	return str(profile['id']) if profile else None
+	return BrowserLoginAuth(api_user=str(profile['id']), access_token=access_token)
 
 
 async def login_with_email_form(
@@ -897,7 +944,7 @@ async def login_with_email_form(
 	*,
 	provider: str = '',
 	account_name: str = '',
-) -> str | None:
+) -> BrowserLoginAuth:
 	await _open_email_login_form(
 		page,
 		timeout_ms,

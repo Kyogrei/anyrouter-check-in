@@ -355,6 +355,8 @@ PROVIDERS={"agentrouter":{"use_proxy":true}}
 
 AnyRouter / AgentRouter 作业要求所有已配置账号都成功才返回成功，并始终在运行摘要列出账号结果。登录会先检查 `/api/user/login` 的服务端响应，再通过 `/api/user/self` 核验会话；即使页面没有再次请求用户接口，也会主动请求核对。登录请求失败、额外验证要求、非 JSON 的 WAF 页面和用户身份校验失败都会报告失败。
 
+新版 AnyRouter 登录返回 `data.user` 和临时 `data.access_token`，脚本会将 Bearer 鉴权用于用户核验与签到请求，令牌只保留在运行内存中。新版 `/api/user/checkin` 接口必须返回已签到状态和有效的每日奖励记录才算成功；只有接口不存在时才回退旧的 `/api/user/sign_in`。
+
 如果签到失败，请检查：
 
 1. 账号配置格式是否正确

@@ -32,6 +32,7 @@ async def test_verify_login_fetches_profile_when_navigation_has_no_response():
 		'url': 'https://site.test/api/user/self',
 		'apiUser': '7',
 		'apiUserKey': 'custom-user',
+		'accessToken': None,
 		'timeout': 15_000,
 	}
 	page.remove_listener.assert_called_once_with('response', page.on.call_args.args[1])
@@ -107,7 +108,7 @@ async def test_submit_login_passes_user_id_and_matches_only_same_origin_login_po
 	response = SimpleNamespace(status=200, json=AsyncMock(return_value={'success': True, 'data': {'id': 7}}))
 	page = prepare_login(monkeypatch, response)
 
-	assert await browser.submit_login_form(page, 60_000) == '7'
+	assert await browser.submit_login_form(page, 60_000) == browser.BrowserLoginAuth(api_user='7')
 	predicate = page.expect_response.call_args.args[0]
 	assert predicate(
 		SimpleNamespace(url='https://site.test/api/user/login?x=1', request=SimpleNamespace(method='POST'))
@@ -171,3 +172,38 @@ def test_profile_rejection_reason_never_logs_private_server_message():
 		browser._profile_failure_reason({'message': 'private@example.test'})
 		== 'provider rejected the user profile request'
 	)
+
+
+@pytest.mark.asyncio
+async def test_modern_login_carries_nested_user_and_dashboard_token_to_verification(monkeypatch, capsys):
+	payload = {
+		'success': True,
+		'data': {'user': {'id': 7}, 'access_token': 'private-dashboard-token', 'token_type': 'Bearer'},
+	}
+	page = prepare_login(monkeypatch, SimpleNamespace(status=200, json=AsyncMock(return_value=payload)))
+	auth = await browser.submit_login_form(page, 60_000)
+	assert auth.api_user == '7'
+	assert auth.access_token == 'private-dashboard-token'
+	page.evaluate = AsyncMock(return_value={'status': 200, 'payload': {'success': True, 'data': {'id': 7}}})
+	assert await browser.verify_browser_login(
+		page, 'https://site.test/console', 100, api_user=auth.api_user, access_token=auth.access_token
+	) == {'id': 7}
+	assert page.evaluate.await_args.args[1]['accessToken'] == 'private-dashboard-token'
+	assert 'private-dashboard-token' not in repr(auth) + capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('token', [None, '', 123])
+async def test_modern_login_rejects_missing_or_invalid_dashboard_token(monkeypatch, token):
+	payload = {'success': True, 'data': {'user': {'id': 7}, 'access_token': token}}
+	page = prepare_login(monkeypatch, SimpleNamespace(status=200, json=AsyncMock(return_value=payload)))
+	with pytest.raises(RuntimeError, match='valid Bearer access token'):
+		await browser.submit_login_form(page, 100)
+
+
+@pytest.mark.asyncio
+async def test_login_verification_challenge_is_not_an_authenticated_session(monkeypatch):
+	payload = {'success': True, 'data': {'requires_2fa': True}}
+	page = prepare_login(monkeypatch, SimpleNamespace(status=200, json=AsyncMock(return_value=payload)))
+	with pytest.raises(RuntimeError, match='additional verification may be required'):
+		await browser.submit_login_form(page, 100)
