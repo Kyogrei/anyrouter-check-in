@@ -1,0 +1,15 @@
+name: Temporary schedule diagnostic
+run-name: Schedule diagnostic (${{ github.event_name }})
+on:
+  schedule:
+    - cron: '2-57/5 * * * *'
+permissions: {}
+jobs:
+  verify-schedule:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Confirm the scheduler event
+        run: |
+          test "$GITHUB_EVENT_NAME" = schedule
+          date -u
