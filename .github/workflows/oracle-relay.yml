@@ -1,0 +1,52 @@
+name: Oracle check-in relay
+run-name: Oracle timer request
+on:
+  push:
+    branches:
+      - oracle-checkin-trigger
+    paths:
+      - .checkin-trigger/heartbeat.json
+permissions:
+  actions: write
+concurrency:
+  group: oracle-checkin-relay
+  cancel-in-progress: false
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Start the production check-in workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          url = f'https://api.github.com/repos/{os.environ["GITHUB_REPOSITORY"]}/actions/workflows/checkin.yml/dispatches'
+          body = json.dumps({'ref': 'main', 'inputs': {'debug': 'false', 'source': 'oracle'}}).encode()
+          for attempt in range(3):
+              request = urllib.request.Request(url, data=body, method='POST', headers={
+                  'Authorization': f'Bearer {os.environ["GH_TOKEN"]}',
+                  'Accept': 'application/vnd.github+json',
+                  'Content-Type': 'application/json',
+                  'User-Agent': 'oracle-checkin-relay',
+              })
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      if response.status != 204:
+                          raise SystemExit(f'Dispatch failed: HTTP {response.status}')
+                  print('Production check-in requested; account results must be confirmed in the child run.')
+                  break
+              except urllib.error.HTTPError as error:
+                  if error.code not in (429, 500, 502, 503, 504) or attempt == 2:
+                      raise SystemExit(f'Dispatch failed: HTTP {error.code}') from None
+              except urllib.error.URLError:
+                  if attempt == 2:
+                      raise SystemExit('Dispatch failed: network request failed') from None
+              time.sleep(5 * (attempt + 1))
+          PY

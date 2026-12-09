@@ -1,5 +1,5 @@
 name: AnyRouter 自动签到
-run-name: ${{ github.event_name == 'schedule' && '定时签到' || '手动补签' }}
+run-name: ${{ github.event_name == 'schedule' && 'GitHub 定时签到' || github.event.inputs.source == 'oracle' && 'Oracle 兜底签到' || '手动补签' }}
 permissions:
   contents: read
 concurrency:
@@ -10,6 +10,14 @@ on:
     - cron: '53 5,11,17,23 * * *'
   workflow_dispatch:
     inputs:
+      source:
+        description: 触发来源
+        required: false
+        default: manual
+        type: choice
+        options:
+          - manual
+          - oracle
       debug:
         description: 开启调试模式（截图 artifact、详细日志）
         required: false

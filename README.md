@@ -355,6 +355,8 @@ PROVIDERS={"agentrouter":{"use_proxy":true}}
 
 Actions 中运行标题会显示“定时签到”或“手动补签”。手动运行成功只能证明登录和签到流程可用，不能证明定时触发已经恢复。排查自动运行时，需要确认出现新的 `schedule` 事件；如果工作流显示 `active`、手动运行正常，但跨过多个计划时间仍没有 `schedule` 记录，应重新启用工作流并提交 cron 更新，再等待实际的定时运行验证。
 
+本 Fork 另配有 [Oracle 定时兜底](deploy/oracle/README.md)：服务器每 15 分钟检查正式工作流，超过 6 小时未成功则补跑，失败后按 1 小时间隔重试。通过仓库专用密钥及推送中继启动正式签到，标题为“Oracle 兜底签到”；站点凭据继续留在 GitHub Secrets。兜底会等待正式工作流结果，并避免已有任务运行时重复触发。
+
 AnyRouter / AgentRouter 作业要求所有已配置账号都成功才返回成功，并始终在运行摘要列出账号结果。登录会先检查 `/api/user/login` 的服务端响应，再通过 `/api/user/self` 核验会话；即使页面没有再次请求用户接口，也会主动请求核对。登录请求失败、额外验证要求、非 JSON 的 WAF 页面和用户身份校验失败都会报告失败。
 
 新版 AnyRouter 登录返回 `data.user` 和临时 `data.access_token`，脚本会将 Bearer 鉴权用于用户核验与签到请求，令牌只保留在运行内存中。新版 `/api/user/checkin` 接口必须返回已签到状态和有效的每日奖励记录才算成功；只有接口不存在时才回退旧的 `/api/user/sign_in`。

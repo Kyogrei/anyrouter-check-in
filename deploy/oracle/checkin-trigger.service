@@ -1,0 +1,25 @@
+[Unit]
+Description=Check GitHub check-in results and request missed runs
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=checkin-trigger
+Group=checkin-trigger
+ExecStart=/usr/bin/python3 /opt/checkin-trigger/oracle_trigger.py
+StateDirectory=checkin-trigger
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=180
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+MemoryMax=128M

@@ -1,0 +1,12 @@
+[Unit]
+Description=Oracle watchdog for missed GitHub check-ins
+
+[Timer]
+OnCalendar=*-*-* *:00/15:00 UTC
+OnActiveSec=30s
+Persistent=true
+AccuracySec=10s
+Unit=checkin-trigger.service
+
+[Install]
+WantedBy=timers.target
