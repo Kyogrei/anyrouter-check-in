@@ -177,6 +177,8 @@ async def login_with_credentials(
 		return None
 
 	page = None
+	login_auth = BrowserLoginAuth()
+	handed_off = False
 	try:
 		page = await context.new_page()
 		await prepare_browser_page(page)
@@ -188,7 +190,6 @@ async def login_with_credentials(
 			account_name=account_name,
 		)
 
-		login_auth = BrowserLoginAuth()
 		if not await is_logged_in(page):
 			if await has_session_cookie(page):
 				print(f'[WARN] {account_name}: Stale session cookie on login page, forcing email login')
@@ -223,7 +224,6 @@ async def login_with_credentials(
 			debug_print(f'[INFO] {account_name}: Current URL: {page.url}')
 			debug_print(f'[INFO] {account_name}: Got cookies: {cookie_names}')
 			await save_login_screenshot(page, provider_name, account_name, 'not-authenticated')
-			await context.close()
 			return None
 
 		cookies = await context.cookies()
@@ -236,15 +236,24 @@ async def login_with_credentials(
 		if is_debug_enabled() and api_user:
 			success_msg += f', api_user={api_user}'
 		print(success_msg)
-		await context.close()
+		handed_off = True
 		return BrowserLoginResult(cookies=all_cookies, api_user=api_user, access_token=login_auth.access_token)
 
 	except Exception as e:
 		print(f'[FAILED] {account_name}: Error during login: {e}')
 		if page is not None:
 			await save_login_screenshot(page, provider_name, account_name, 'login-error')
-		await context.close()
 		return None
+	finally:
+		if not handed_off and page is not None and login_auth.access_token:
+			from utils.browser import close_browser_login_session
+
+			if not await close_browser_login_session(page, provider_config.domain, login_auth.access_token):
+				print(f'[WARN] {account_name}: Could not close the temporary dashboard login session')
+		try:
+			await context.close()
+		except Exception:
+			print(f'[WARN] {account_name}: Browser context did not close cleanly')
 
 
 def get_user_info(client, headers, user_info_url: str):
@@ -527,31 +536,34 @@ def run_check_in_requests(
 			if access_token:
 				headers['Authorization'] = f'Bearer {access_token}'
 
-			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
-			user_info_before = get_user_info(client, headers, user_info_url)
-			if user_info_before and user_info_before.get('success'):
-				print(user_info_before['display'])
-			elif user_info_before:
-				print(user_info_before.get('error', 'Unknown error'))
+			from utils.newapi import dashboard_session
 
-			if provider_config.needs_manual_check_in():
-				if not user_info_before or user_info_before.get('success') is not True:
-					print(f'[FAILED] {account_name}: Cannot check in without a verified user profile')
-					return False, user_info_before, None
-				success = execute_check_in(client, account_name, provider_config, headers)
+			with dashboard_session(client, provider_config.domain, access_token, headers):
+				user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
+				user_info_before = get_user_info(client, headers, user_info_url)
+				if user_info_before and user_info_before.get('success'):
+					print(user_info_before['display'])
+				elif user_info_before:
+					print(user_info_before.get('error', 'Unknown error'))
+
+				if provider_config.needs_manual_check_in():
+					if not user_info_before or user_info_before.get('success') is not True:
+						print(f'[FAILED] {account_name}: Cannot check in without a verified user profile')
+						return False, user_info_before, None
+					success = execute_check_in(client, account_name, provider_config, headers)
+					user_info_after = get_user_info(client, headers, user_info_url)
+					if not user_info_after or user_info_after.get('success') is not True:
+						print(f'[FAILED] {account_name}: User profile could not be confirmed after check-in')
+						success = False
+					return success, user_info_before, user_info_after
+
 				user_info_after = get_user_info(client, headers, user_info_url)
-				if not user_info_after or user_info_after.get('success') is not True:
-					print(f'[FAILED] {account_name}: User profile could not be confirmed after check-in')
-					success = False
-				return success, user_info_before, user_info_after
-
-			user_info_after = get_user_info(client, headers, user_info_url)
-			if user_info_after and user_info_after.get('success'):
-				print(f'[INFO] {account_name}: Check-in completed automatically (triggered by user info request)')
-				return True, user_info_before, user_info_after
-			error = user_info_after.get('error', 'Unknown error') if user_info_after else 'Unknown error'
-			print(f'[FAILED] {account_name}: Auto check-in failed - {error}')
-			return False, user_info_before, user_info_after
+				if user_info_after and user_info_after.get('success'):
+					print(f'[INFO] {account_name}: Check-in completed automatically (triggered by user info request)')
+					return True, user_info_before, user_info_after
+				error = user_info_after.get('error', 'Unknown error') if user_info_after else 'Unknown error'
+				print(f'[FAILED] {account_name}: Auto check-in failed - {error}')
+				return False, user_info_before, user_info_after
 
 	except Exception as e:
 		print(f'[FAILED] {account_name}: Error occurred during check-in process - {str(e)[:50]}...')

@@ -32,6 +32,8 @@ def run_with_responses(responses):
 			assert json.loads(request.content) == {'username': 'test-user', 'password': 'test-password'}
 		else:
 			assert request.headers['Authorization'] == f'Bearer {TOKEN}'
+		if request.url.path == '/api/user/auth/logout':
+			return httpx.Response(200, json={'success': True})
 		return httpx.Response(200, json=responses.pop(0))
 
 	with httpx.Client(base_url=DOMAIN, transport=httpx.MockTransport(handle)) as client:
@@ -45,13 +47,17 @@ def test_already_checked_uses_record_without_claiming_again():
 	assert result.newly_checked is False
 	assert result.checkin_date == '2026-12-02'
 	assert result.quota_awarded == 9256738
-	assert requests == [('POST', '/api/user/login'), ('GET', '/api/user/checkin')]
+	assert requests == [('POST', '/api/user/login'), ('GET', '/api/user/checkin'), ('POST', '/api/user/auth/logout')]
 
 
 def test_new_checkin_requires_followup_confirmation():
 	result, requests = run_with_responses([LOGIN, UNCHECKED, {'success': True}, CHECKED])
 	assert result.newly_checked is True
-	assert requests[-2:] == [('POST', '/api/user/checkin'), ('GET', '/api/user/checkin')]
+	assert requests[-3:] == [
+		('POST', '/api/user/checkin'),
+		('GET', '/api/user/checkin'),
+		('POST', '/api/user/auth/logout'),
+	]
 
 
 def test_concurrent_claim_counts_as_already_checked_only_after_confirmation():

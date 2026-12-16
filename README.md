@@ -361,6 +361,8 @@ AnyRouter / AgentRouter 作业要求所有已配置账号都成功才返回成�
 
 新版 AnyRouter 登录返回 `data.user` 和临时 `data.access_token`，脚本会将 Bearer 鉴权用于用户核验与签到请求，令牌只保留在运行内存中。新版 `/api/user/checkin` 接口必须返回已签到状态和有效的每日奖励记录才算成功；只有接口不存在时才回退旧的 `/api/user/sign_in`。
 
+每次使用新版登录创建的临时会话，都会在签到结束或失败后调用 `/api/user/auth/logout` 退出。浏览器身份核验失败时也会尝试关闭刚创建的会话。该操作仅退出本次运行的会话，用户提供的旧版 Cookie 会话会保留。`HTTP 409 / AUTH_SESSION_LIMIT` 表示活跃会话已满，需要通过已登录的站点页面撤销旧脚本会话后重试。
+
 如果签到失败，请检查：
 
 1. 账号配置格式是否正确

@@ -380,6 +380,34 @@ async def has_session_cookie(page: Page) -> bool:
 	return any(c.get('name') == SESSION_COOKIE_NAME and c.get('value') for c in cookies)
 
 
+async def close_browser_login_session(page: Page, domain: str, access_token: str) -> bool:
+	"""Close a newly issued session when browser identity verification fails."""
+	from utils.newapi import LOGOUT_PATH
+
+	try:
+		return (
+			await page.evaluate(
+				"""async ({ url, token }) => {
+				if (new URL(url).origin !== location.origin) return false;
+				const controller = new AbortController();
+				const timer = setTimeout(() => controller.abort(), 15000);
+				try {
+					const response = await fetch(url, {
+						method: 'POST', credentials: 'include', signal: controller.signal,
+						headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}',
+					});
+					const data = await response.json();
+					return response.status === 200 && data.success === true;
+				} finally { clearTimeout(timer); }
+			}""",
+				{'url': f'{domain}{LOGOUT_PATH}', 'token': access_token},
+			)
+			is True
+		)
+	except Exception:
+		return False
+
+
 def _extract_user_profile(payload: object) -> dict | None:
 	if not isinstance(payload, dict):
 		return None

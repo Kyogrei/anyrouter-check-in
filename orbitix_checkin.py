@@ -10,7 +10,7 @@ from pathlib import Path
 
 import httpx
 
-from utils.newapi import login_error
+from utils.newapi import SessionCleanupError, dashboard_session, login_error
 
 DOMAIN = 'https://new.orbitix.site'
 
@@ -101,15 +101,16 @@ def check_in(client: httpx.Client, username: str, password: str) -> CheckinResul
 		raise CheckinError('Login did not return an access token')
 	client.headers['Authorization'] = f'Bearer {token}'
 
-	stats = get_status(client)
-	if stats['checked_in_today']:
-		return confirmed_result(stats, newly_checked=False)
+	with dashboard_session(client, DOMAIN, token):
+		stats = get_status(client)
+		if stats['checked_in_today']:
+			return confirmed_result(stats, newly_checked=False)
 
-	response = request_json(client, 'POST', '/api/user/checkin', 'Check-in', json={})
-	# Another scheduled/manual request may have claimed the reward concurrently.
-	# Confirm the recorded daily state even if POST reports an already-claimed reward.
-	stats = get_status(client)
-	return confirmed_result(stats, newly_checked=response.get('success') is True)
+		response = request_json(client, 'POST', '/api/user/checkin', 'Check-in', json={})
+		# Another scheduled/manual request may have claimed the reward concurrently.
+		# Confirm the recorded daily state even if POST reports an already-claimed reward.
+		stats = get_status(client)
+		return confirmed_result(stats, newly_checked=response.get('success') is True)
 
 
 def main() -> int:
@@ -122,7 +123,7 @@ def main() -> int:
 			follow_redirects=False,
 		) as client:
 			result = check_in(client, os.getenv('ORBITIX_USERNAME', ''), os.getenv('ORBITIX_PASSWORD', ''))
-	except CheckinError as error:
+	except (CheckinError, SessionCleanupError) as error:
 		print(f'[FAILED] Orbitix: {error}')
 		return 1
 

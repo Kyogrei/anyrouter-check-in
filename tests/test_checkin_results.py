@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import httpx
@@ -74,6 +75,8 @@ def test_bearer_auth_is_used_for_profiles_and_confirmed_newapi_checkin(monkeypat
 		requests.append(request)
 		assert request.headers['Authorization'] == 'Bearer private-dashboard-token'
 		assert request.headers['new-api-user'] == '7'
+		if request.url.path == '/api/user/auth/logout':
+			return httpx.Response(200, json={'success': True})
 		if request.url.path == '/api/user/self':
 			return httpx.Response(200, json={'success': True, 'data': {'id': 7, 'quota': 1000000, 'used_quota': 0}})
 		assert request.url.path == '/api/user/checkin'
@@ -114,6 +117,7 @@ def test_bearer_auth_is_used_for_profiles_and_confirmed_newapi_checkin(monkeypat
 		('POST', '/api/user/checkin'),
 		('GET', '/api/user/checkin'),
 		('GET', '/api/user/self'),
+		('POST', '/api/user/auth/logout'),
 	]
 	assert 'Daily record confirmed; date 2026-12-08; reward $1.00' in capsys.readouterr().out
 
@@ -133,3 +137,43 @@ async def test_checkin_account_passes_bearer_auth_even_without_session_cookies(m
 	)
 	assert run.call_args.kwargs['access_token'] == 'private-dashboard-token'
 	assert 'private-dashboard-token' not in repr(login)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('verified', [True, False])
+async def test_browser_session_is_closed_if_it_cannot_be_handed_to_checkin(monkeypatch, verified):
+	from utils import browser
+
+	page = SimpleNamespace(url='https://site.test/console')
+	context = SimpleNamespace(
+		new_page=AsyncMock(return_value=page), cookies=AsyncMock(return_value=[]), close=AsyncMock()
+	)
+	settings = SimpleNamespace(
+		profile_dir='test', persist_profile=False, headless=True, humanize=False, wait_timeout_ms=100
+	)
+	monkeypatch.setattr(checkin, 'load_browser_login_settings', lambda *args, **kwargs: settings)
+	monkeypatch.setattr(checkin, 'launch_login_context', AsyncMock(return_value=context))
+	for name in ('prepare_browser_page', 'navigate_login_page', 'save_login_screenshot'):
+		monkeypatch.setattr(checkin, name, AsyncMock())
+	monkeypatch.setattr(checkin, 'is_logged_in', AsyncMock(return_value=False))
+	monkeypatch.setattr(checkin, 'has_session_cookie', AsyncMock(return_value=False))
+	monkeypatch.setattr(
+		checkin, 'login_with_email_form', AsyncMock(return_value=browser.BrowserLoginAuth('7', 'private-token'))
+	)
+	monkeypatch.setattr(checkin, 'verify_browser_login', AsyncMock(return_value={'id': 7} if verified else None))
+	logout = AsyncMock(return_value=True)
+	monkeypatch.setattr(browser, 'close_browser_login_session', logout)
+	result = await checkin.login_with_credentials(
+		'Account',
+		ProviderConfig(name='custom', domain='https://site.test'),
+		'custom',
+		'user@test.invalid',
+		'test-password',
+	)
+	if verified:
+		assert result is not None and result.access_token == 'private-token'
+		logout.assert_not_awaited()
+	else:
+		assert result is None
+		logout.assert_awaited_once_with(page, 'https://site.test', 'private-token')
+	context.close.assert_awaited_once()
