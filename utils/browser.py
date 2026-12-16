@@ -902,7 +902,13 @@ async def submit_login_form(page: Page, timeout_ms: int) -> BrowserLoginAuth:
 			'Login form sent no login API response; check form requirements or site verification'
 		) from None
 	if response.status != 200:
-		raise RuntimeError(f'Login API failed: HTTP {response.status}')
+		from utils.newapi import login_error
+
+		try:
+			failure = await response.json()
+		except Exception:
+			failure = None
+		raise RuntimeError(f'Login API failed: {login_error(response.status, failure)}')
 	try:
 		payload = await response.json()
 	except Exception:

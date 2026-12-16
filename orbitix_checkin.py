@@ -10,6 +10,8 @@ from pathlib import Path
 
 import httpx
 
+from utils.newapi import login_error
+
 DOMAIN = 'https://new.orbitix.site'
 
 
@@ -30,6 +32,12 @@ def request_json(client: httpx.Client, method: str, path: str, operation: str, *
 	except httpx.HTTPError:
 		raise CheckinError(f'{operation}: network request failed') from None
 	if response.status_code != 200:
+		if operation == 'Login':
+			try:
+				failure = response.json()
+			except ValueError:
+				failure = None
+			raise CheckinError(f'{operation}: {login_error(response.status_code, failure)}')
 		raise CheckinError(f'{operation}: HTTP {response.status_code}')
 	try:
 		document = response.json()
